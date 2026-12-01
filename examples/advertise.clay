@@ -1,0 +1,42 @@
+// Advertise a service on the local network.
+//
+//   clay examples/advertise.clay [seconds] [name] [type] [port]
+//
+// Defaults: run for 60 seconds, instance "Clay Demo", type _http._tcp, port 8080.
+// While it runs, find it from another terminal:
+//   clay examples/browse.clay _http._tcp         (this brick)
+//   dns-sd -B _http._tcp                         (macOS)
+//   avahi-browse -r _http._tcp                   (Linux)
+//
+// It stops after the time is up and sends "goodbye" records so others forget it
+// at once. (Clay can't catch Ctrl-C, which would leave the entry cached until its
+// TTL runs out, so the demo ends on a timer.)
+import("mdns")
+
+args = System args()
+seconds = 60
+name = "Clay Demo"
+type = "_http._tcp"
+port = 8080
+(args size > 0) ifTrue { seconds = (args at(0)) toInt }
+(args size > 1) ifTrue { name = args at(1) }
+(args size > 2) ifTrue { type = args at(2) }
+(args size > 3) ifTrue { port = (args at(3)) toInt }
+
+svc = Mdns Service new(name, type, port)
+svc txt = ["path=/", "made-with=clay"]
+
+responder = Mdns Responder new
+responder onRename = { |what, old, new| ("name taken, " + what + " is now '" + new + "'") println }
+responder add(svc)
+
+"probing for a free name..." println
+responder start          // returns at once; probing runs inside poll
+responder awaitReady     // (an app with its own loop would just keep polling)
+("advertising '" + svc instance + "' (" + type + ") on " + responder hostFullName + ":" + port toString + " at " + responder address) println
+
+deadline = System clock + (seconds * 1000)
+{ System clock < deadline } whileTrue { responder poll(250) }
+
+responder stop
+"stopped; goodbyes sent" println

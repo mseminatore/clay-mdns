@@ -7,7 +7,7 @@
 //   svc txt = ["path=/", "version=1"]
 //   responder = Mdns Responder new("mybox")      // host becomes mybox.local
 //   responder add(svc)
-//   responder start                              // probes, then announces
+//   responder start                              // returns at once; probing happens in poll
 //   { running } whileTrue { responder poll(250) }  // answers queries
 //   responder stop                               // sends goodbyes
 //
@@ -238,7 +238,11 @@ Mdns Responder = Mdns Endpoint clone {
     conflict = false
     conflictName = nil
     onRename = nil           // optional block: { |what, oldName, newName| ... }
-    waitHook = nil           // optional block run while probing waits (lets one program probe and answer)
+    probesSent = 0
+    probeAttempts = 0
+    nextProbe = nil
+    onReady = nil            // optional block, called once when probing is done
+    waitHook = nil           // optional block run by awaitReady's loop (lets one program probe and answer)
 
     init(hostname = nil, address = nil) {
         super init
@@ -251,6 +255,10 @@ Mdns Responder = Mdns Endpoint clone {
         self announcesLeft = 0
         self onRename = nil
         self waitHook = nil
+        self onReady = nil
+        self probesSent = 0
+        self probeAttempts = 0
+        self nextProbe = nil
     }
 
     // "mybox.local"
@@ -321,23 +329,39 @@ Mdns Responder = Mdns Endpoint clone {
 
     // --- lifecycle ---
 
-    // Open the socket, probe for name conflicts (renaming on conflict), then
-    // start announcing. Blocks for about 750ms while probing.
+    // Open the socket and begin probing. Returns at once: the probes (and, once
+    // the names are ours, the announcements) go out as you call `poll`. `ready`
+    // turns true when probing is done; `awaitReady` waits for that.
     start() {
         (self address == nil) ifTrue { self address = Mdns localAddress }
         (self address == nil) ifTrue { raise("mdns: can't work out this computer's IPv4 address; pass it to Mdns Responder new(hostname, address)") }
         self open
         self state = "probing"
-        self probe
-        self state = "running"
-        self announcesLeft = 2
-        self nextAnnounce = System clock
+        self conflict = false
+        self probesSent = 0
+        self probeAttempts = 1
+        self nextProbe = System clock
         self tick
         self
     }
 
+    // True once the names have been claimed and we're answering queries.
+    ready() { self state == "running" }
+
+    // Poll until `ready` (or `ms` milliseconds pass). Returns `ready`. Handy for
+    // scripts; an app with its own loop can just keep calling `poll(0)`.
+    awaitReady(ms = 10000) {
+        deadline = System clock + ms
+        { !(self ready) && (System clock < deadline) } whileTrue {
+            self poll(50)
+            (self getSlot("waitHook") == nil) ifFalse { self waitHook() }
+        }
+        self ready
+    }
+
     // Send goodbyes and close.
     stop() {
+        self nextProbe = nil
         (self state == "running") ifTrue {
             self sendRecords(self services, 0)
         }
@@ -352,23 +376,30 @@ Mdns Responder = Mdns Endpoint clone {
         self
     }
 
-    // RFC 6762 section 8: ask three times, 250ms apart, whether anyone else
-    // owns our names. If someone does, pick a new name and start again.
-    probe() {
-        attempts = 0
-        clean = false
-        { !clean } whileTrue {
-            attempts = attempts + 1
-            (attempts > 12) ifTrue { raise("mdns: gave up finding an unused name") }
+    // RFC 6762 section 8: ask three times, 250ms apart, whether anyone else owns
+    // our names. If someone does, pick a new name and start again. Driven by
+    // `tick`, which `poll` calls.
+    probeStep() {
+        now = System clock
+        (now < self nextProbe) ifTrue { return self }
+        (self conflict) ifTrue {
+            self probeAttempts = self probeAttempts + 1
+            (self probeAttempts > 12) ifTrue { raise("mdns: gave up finding an unused name") }
+            self resolveConflict
             self conflict = false
-            3 times { |i|
-                (self conflict) ifFalse {
-                    self sendProbe
-                    self waitFor(250)
-                }
-            }
-            clean = !(self conflict)
-            (self conflict) ifTrue { self resolveConflict }
+            self probesSent = 0
+        }
+        (self probesSent < 3) ifTrue {
+            self sendProbe
+            self probesSent = self probesSent + 1
+            self nextProbe = now + 250
+        } ifFalse {
+            // three quiet probes: the names are ours
+            self state = "running"
+            self nextProbe = nil
+            self announcesLeft = 2
+            self nextAnnounce = now
+            (self getSlot("onReady") == nil) ifFalse { self onReady() }
         }
         self
     }
@@ -384,17 +415,6 @@ Mdns Responder = Mdns Endpoint clone {
             m authorities push(self txtRecord(s))
         }
         self send(m)
-    }
-
-    // Poll for `ms` ms in total, stopping early on a conflict.
-    waitFor(ms) {
-        deadline = System clock + ms
-        { (System clock < deadline) && !(self conflict) } whileTrue {
-            left = deadline - System clock
-            (left > 50) ifTrue { left = 50 }
-            self poll(left)
-            (self getSlot("waitHook") == nil) ifFalse { self waitHook() }
-        }
     }
 
     // A different host owns a name we wanted. Rename ours: the host "box"
@@ -438,13 +458,18 @@ Mdns Responder = Mdns Endpoint clone {
     // --- timers ---
 
     nextEventIn() {
-        (self nextAnnounce == nil) ifTrue { return nil }
-        left = self nextAnnounce - System clock
-        (left < 0) ifTrue { return 0 }
-        left
+        due = nil
+        (self nextAnnounce == nil) ifFalse { due = self nextAnnounce - System clock }
+        ((self state == "probing") && (self nextProbe != nil)) ifTrue {
+            d = self nextProbe - System clock
+            ((due == nil) || (d < due)) ifTrue { due = d }
+        }
+        ((due != nil) && (due < 0)) ifTrue { due = 0 }
+        due
     }
 
     tick() {
+        (self state == "probing") ifTrue { self probeStep }
         ((self state == "running") && (self nextAnnounce != nil) && (System clock >= self nextAnnounce)) ifTrue {
             self announce
             self announcesLeft = self announcesLeft - 1

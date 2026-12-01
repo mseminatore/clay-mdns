@@ -110,6 +110,8 @@ outcome = try { probe open
             r = Mdns Responder new("clay-test-host", "10.9.8.7")
             r add(svc)
             r start
+            Test assertFalse(r ready)
+            Test assertTrue(r awaitReady)
 
             b = Mdns Browser new("_claytest._tcp")
             gone = []
@@ -135,6 +137,7 @@ outcome = try { probe open
         Test it("resolves a host name") {
             r = Mdns Responder new("clay-test-host2", "10.9.8.8")
             r start
+            r awaitReady
             b = Mdns Browser new(nil)
             b start
             b queryHost("clay-test-host2.local")
@@ -147,12 +150,14 @@ outcome = try { probe open
         Test it("renames on a name conflict") {
             a = Mdns Responder new("clay-clash", "10.9.8.1")
             a start
+            a awaitReady
             renamed = []
             b = Mdns Responder new("clay-clash", "10.9.8.2")
             b onRename = { |what, old, new| renamed push(what + ":" + old + "->" + new) }
             // a must keep answering while b probes
-            b waitHook = { a poll(10) }
+            b waitHook = { a poll(0) }
             b start
+            Test assertTrue(b awaitReady)
             Test assertEqual(renamed, ["host:clay-clash->clay-clash-2"])
             Test assertEqual(b hostname, "clay-clash-2")
             a stop

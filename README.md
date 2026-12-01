@@ -17,14 +17,15 @@ svc txt = ["path=/", "version=1"]
 
 responder = Mdns Responder new("mybox")     // this host becomes mybox.local
 responder add(svc)
-responder start                              // probes for name clashes, then announces
+responder start                              // returns at once
 
-{ true } whileTrue { responder poll(250) }   // answers queries as they arrive
+{ true } whileTrue { responder poll(250) }   // probes, announces, answers queries
 // responder stop                            // sends "goodbye" so caches forget you
 ```
 
-`start` takes about 750 ms: it asks the network three times whether the names are taken. If
-they are, the host becomes `mybox-2` (or the instance `My Web Server (2)`); read
+`start` returns immediately. Over the next ~750 ms of `poll` calls it asks the network three
+times whether the names are taken (`responder ready` turns true when it's done, or call
+`responder awaitReady`, or set `responder onReady = { ... }`). If they are, the host becomes `mybox-2` (or the instance `My Web Server (2)`); read
 `responder hostname` / `svc instance` afterwards or set `responder onRename = { |what, old, new| ... }`.
 
 The host's address is detected with `Mdns localAddress`; pass one explicitly if it guesses
@@ -56,6 +57,15 @@ Mdns listen(5000, { |msg, host, port| msg records each { |r| r toString println 
 A `Service` found by a browser has `instance`, `type`, `host`, `port`, `addresses`, `txt`
 (and `txtDict`). It appears in `services` once its port and an address are known.
 
+## Examples
+
+Run these in two terminals to see it work end to end:
+
+```sh
+clay examples/advertise.clay 60 "Clay Demo" _http._tcp 8080   # advertise for 60 s
+clay examples/browse.clay _http._tcp 10                       # watch for 10 s
+```
+
 ## Notes
 
 - Uses Clay's `Socket udp` on port 5353 with `reuse` on, so it coexists with the system's
@@ -79,8 +89,6 @@ depend on one). On another Git host, delete it.
 
 ## Publish
 
-1. Choose a license and add a `LICENSE` file.
-2. Commit and push to GitHub (or another Git host).
 3. Tag a release: `git tag v0.1.0 && git push --tags`.
 4. To let people find it, list it in the
    [clay-registry](https://github.com/mseminatore/clay-registry) with a pull request.

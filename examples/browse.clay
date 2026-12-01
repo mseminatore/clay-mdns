@@ -1,0 +1,29 @@
+// Watch for services of one type and print them as they come and go.
+//
+//   clay examples/browse.clay [type] [seconds]
+//
+// Defaults: _http._tcp for 10 seconds. Try "_services._dns-sd._udp" to list the
+// service types on the network (it shows types, not instances), or run
+// examples/advertise.clay in another terminal and watch it appear.
+import("mdns")
+
+args = System args()
+type = "_http._tcp"
+seconds = 10
+(args size > 0) ifTrue { type = args at(0) }
+(args size > 1) ifTrue { seconds = (args at(1)) toInt }
+
+browser = Mdns Browser new(type)
+browser onFound = { |s|
+    ("+ " + s instance + "  " + s host + " " + s addresses first + ":" + s port toString + "  " + s txt toString) println
+}
+browser onRemoved = { |s| ("- " + s instance) println }
+
+("browsing for " + type + " for " + seconds toString + "s...") println
+browser start
+deadline = System clock + (seconds * 1000)
+{ System clock < deadline } whileTrue { browser poll(250) }
+browser stop
+
+found = browser services
+(found size == 0) ifTrue { "none found" println }
