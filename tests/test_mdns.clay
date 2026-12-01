@@ -1,0 +1,184 @@
+// Tests for the mdns brick. Run them from the brick's directory:
+//   clay tests/test_mdns.clay
+// The wire-format tests need no network. The last group sends real multicast
+// datagrams on this computer; if there is no multicast route it is skipped.
+import("mdns")
+import("stdlib/test")
+
+// Run `block` while pumping every endpoint in `list` for `ms` milliseconds.
+pump = { |list, ms|
+    deadline = System clock + ms
+    { System clock < deadline } whileTrue { list each { |e| e poll(20) } }
+}
+
+Test describe("Wire") {
+    Test it("round-trips a message with every record type") {
+        m = Mdns Message new(33792, 7)
+        m questions push(Mdns Question new("_http._tcp.local", 12, true))
+        p = Mdns Record new("_http._tcp.local", 12, 4500)
+        p target = "Web._http._tcp.local"
+        s = Mdns Record new("Web._http._tcp.local", 33, 120)
+        s port = 8080
+        s priority = 1
+        s weight = 2
+        s target = "box.local"
+        s flush = true
+        t = Mdns Record new("Web._http._tcp.local", 16, 4500)
+        t txt = ["path=/", "v=1"]
+        a = Mdns Record new("box.local", 1, 120)
+        a address = "10.1.2.3"
+        [p, s, t, a] each { |r| m answers push(r) }
+        d = Mdns Wire decode(m encode)
+        Test assertEqual(d id, 7)
+        Test assertTrue(d isResponse)
+        Test assertEqual(d questions size, 1)
+        Test assertTrue(d questions first unicast)
+        Test assertEqual(d answers size, 4)
+        Test assertEqual(d answers at(1) port, 8080)
+        Test assertEqual(d answers at(1) target, "box.local")
+        Test assertTrue(d answers at(1) flush)
+        Test assertEqual(d answers at(2) txt, ["path=/", "v=1"])
+        Test assertEqual(d answers at(3) address, "10.1.2.3")
+        Test assertEqual(d answers at(0) ttl, 4500)
+    }
+
+    Test it("keeps dots inside an instance name") {
+        svc = Mdns Service new("Printer v1.2", "_ipp._tcp", 631)
+        Test assertEqual(svc fullName, "Printer v1\\.2._ipp._tcp.local")
+        r = Mdns Record new("x.local", 12, 10)
+        r target = svc fullName
+        m = Mdns Message new(33792)
+        m answers push(r)
+        back = Mdns Wire decode(m encode)
+        Test assertEqual(back answers first target, svc fullName)
+    }
+
+    Test it("decodes compressed names") {
+        // header: 0 questions, 1 answer; the answer's name is "a.local",
+        // its PTR data points back at it with a compression pointer
+        bytes = [0,0, 132,0, 0,0, 0,1, 0,0, 0,0,
+                 1,97, 5,108,111,99,97,108, 0,
+                 0,12, 0,1, 0,0,0,10, 0,2, 192,12]
+        d = Mdns Wire decode(String fromBytes(bytes))
+        Test assertEqual(d answers first name, "a.local")
+        Test assertEqual(d answers first target, "a.local")
+    }
+
+    Test it("rejects junk instead of crashing") {
+        Test assertEqual(Mdns Wire decode("junk"), nil)
+        Test assertEqual(Mdns Wire decode(String fromBytes([0,0,0,0,0,1,0,0,0,0,0,0, 255])), nil)
+        // a name that points at itself
+        loop = [0,0, 0,0, 0,1, 0,0, 0,0, 0,0, 192,12, 0,1, 0,1]
+        Test assertEqual(Mdns Wire decode(String fromBytes(loop)), nil)
+    }
+}
+
+Test describe("Service") {
+    Test it("parses TXT entries") {
+        s = Mdns Service new("x", "_a._tcp", 1)
+        s txt = ["a=1", "flag", "b=x=y"]
+        d = s txtDict
+        Test assertEqual(d get("a"), "1")
+        Test assertEqual(d get("flag"), "")
+        Test assertEqual(d get("b"), "x=y")
+    }
+}
+
+Test describe("Responder naming") {
+    Test it("bumps host and instance names on conflict") {
+        Test assertEqual(Mdns Responder bumpHost("box"), "box-2")
+        Test assertEqual(Mdns Responder bumpHost("box-2"), "box-3")
+        Test assertEqual(Mdns Responder bumpInstance("Web"), "Web (2)")
+        Test assertEqual(Mdns Responder bumpInstance("Web (2)"), "Web (3)")
+    }
+}
+
+// --- over the network (loopback multicast on this computer) ---
+canMulticast = true
+probe = Mdns Endpoint new
+outcome = try { probe open
+                probe send(Mdns Message new(0))
+                probe close
+                "ok" } catch { |e| "no" }
+(outcome == "no") ifTrue { canMulticast = false }
+
+(canMulticast) ifTrue {
+    Test describe("Responder and Browser") {
+        Test it("advertises, is found, and says goodbye") {
+            svc = Mdns Service new("Clay Test", "_claytest._tcp", 4242)
+            svc txt = ["k=v"]
+            r = Mdns Responder new("clay-test-host", "10.9.8.7")
+            r add(svc)
+            r start
+
+            b = Mdns Browser new("_claytest._tcp")
+            gone = []
+            b onRemoved = { |s| gone push(s instance) }
+            b start
+            pump([r, b], 1500)
+
+            found = b services
+            Test assertEqual(found size, 1)
+            Test assertEqual(found first instance, "Clay Test")
+            Test assertEqual(found first port, 4242)
+            Test assertEqual(found first host, "clay-test-host.local")
+            Test assertEqual(found first addresses, ["10.9.8.7"])
+            Test assertEqual(found first txt, ["k=v"])
+
+            r stop
+            pump([b], 300)
+            Test assertEqual(b services size, 0)
+            Test assertEqual(gone, ["Clay Test"])
+            b stop
+        }
+
+        Test it("resolves a host name") {
+            r = Mdns Responder new("clay-test-host2", "10.9.8.8")
+            r start
+            b = Mdns Browser new(nil)
+            b start
+            b queryHost("clay-test-host2.local")
+            pump([r, b], 800)
+            Test assertEqual(b addressOf("clay-test-host2.local"), "10.9.8.8")
+            r stop
+            b stop
+        }
+
+        Test it("renames on a name conflict") {
+            a = Mdns Responder new("clay-clash", "10.9.8.1")
+            a start
+            renamed = []
+            b = Mdns Responder new("clay-clash", "10.9.8.2")
+            b onRename = { |what, old, new| renamed push(what + ":" + old + "->" + new) }
+            // a must keep answering while b probes
+            b waitHook = { a poll(10) }
+            b start
+            Test assertEqual(renamed, ["host:clay-clash->clay-clash-2"])
+            Test assertEqual(b hostname, "clay-clash-2")
+            a stop
+            b stop
+        }
+
+        Test it("listens passively") {
+            seen = []
+            e = Mdns Endpoint new
+            e onMessage = { |m, h, p| seen push(m) }
+            e open
+            q = Mdns Endpoint new
+            q open
+            qm = Mdns Message new(0)
+            qm questions push(Mdns Question new("_listen._tcp.local", 12))
+            q send(qm)
+            q close
+            pump([e], 300)
+            e close
+            names = []
+            seen each { |m| m questions each { |x| names push(x name) } }
+            Test assertTrue(names contains("_listen._tcp.local"))
+        }
+    }
+} ifFalse {
+    "multicast: not available here, network tests skipped" println
+}
+
+Test run

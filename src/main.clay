@@ -1,0 +1,786 @@
+// mdns -- multicast DNS (Bonjour / Avahi) service advertising and discovery
+//
+// Advertise a service:
+//   import("mdns")
+//
+//   svc = Mdns Service new("My Web Server", "_http._tcp", 8080)
+//   svc txt = ["path=/", "version=1"]
+//   responder = Mdns Responder new("mybox")      // host becomes mybox.local
+//   responder add(svc)
+//   responder start                              // probes, then announces
+//   { running } whileTrue { responder poll(250) }  // answers queries
+//   responder stop                               // sends goodbyes
+//
+// Find services (optional -- you can advertise without ever receiving):
+//   Mdns browse("_http._tcp", 3000) each { |s|
+//       (s instance + " at " + s addresses first + ":" + s port toString) println
+//   }
+//   Mdns lookup("mybox.local", 2000)             // "192.168.1.20"
+//
+// Nothing runs in the background: advertising and browsing both work when you
+// call `poll(ms)`, so you decide where your program waits.
+//
+// Every brick shares one set of top-level names with the program that imports
+// it, so this one defines only `Mdns`; everything else hangs off it.
+
+Mdns = Object clone {
+    GROUP = "224.0.0.251"
+    PORT = 5353
+    META_QUERY = "_services._dns-sd._udp.local"
+
+    // The first usable IPv4 address of this computer (not loopback or
+    // link-local), or nil if none could be found. mDNS needs to say where the
+    // host is; if this guesses wrong, pass the address to Responder new.
+    localAddress() {
+        addrs = try { Socket resolve(System hostname) } catch { |e| [] }
+        found = addrs find { |a|
+            ((a split(".")) size == 4) && !(a startsWith("127.")) && !(a startsWith("169.254.")) && !(a startsWith("0."))
+        }
+        found
+    }
+
+    // This computer's name without any ".local", as a default mDNS host name.
+    defaultHostname() {
+        h = System hostname
+        h = (h split(".")) first
+        (h == nil || h length == 0) ifTrue { return "clay-host" }
+        h
+    }
+
+    // Look for instances of a service type for `ms` milliseconds. Returns an
+    // Array of Mdns Service objects (instance, type, host, port, addresses, txt).
+    browse(type, ms = 3000) {
+        b = Mdns Browser new(type)
+        b start
+        deadline = System clock + ms
+        { System clock < deadline } whileTrue { b poll(100) }
+        found = b services
+        b stop
+        found
+    }
+
+    // Resolve "name.local" to an IPv4 address string, or nil on timeout.
+    lookup(hostname, ms = 2000) {
+        b = Mdns Browser new(nil)
+        b start
+        b queryHost(hostname)
+        deadline = System clock + ms
+        addr = nil
+        { (addr == nil) && (System clock < deadline) } whileTrue {
+            b poll(100)
+            addr = b addressOf(hostname)
+            // responders may not repeat an answer within a second, so ask again
+            (addr == nil) ifTrue { b queryHost(hostname) }
+        }
+        b stop
+        addr
+    }
+
+    // Passive receive: call `handler(message, fromHost, fromPort)` for every
+    // mDNS packet seen for `ms` milliseconds. Doesn't send anything.
+    listen(ms, handler) {
+        e = Mdns Endpoint new
+        e onMessage = handler
+        e open
+        deadline = System clock + ms
+        { System clock < deadline } whileTrue { e poll(100) }
+        e close
+        self
+    }
+}
+
+import("wire.clay")
+
+// The UDP side shared by Responder and Browser: open the socket, join the mDNS
+// group, wait for packets, decode them, remember what we sent.
+Mdns Endpoint = Object clone {
+    socket = nil
+    sent = nil
+    onMessage = nil      // optional block: { |message, host, port| ... }
+                         // (Clay runs a block stored in a slot when the slot is read,
+                         // so the code here tests it with getSlot)
+
+    init() {
+        self socket = nil
+        self sent = []
+        self onMessage = nil
+    }
+
+    isOpen() { self socket != nil }
+
+    open() {
+        (self socket == nil) ifTrue {
+            // reuse: other mDNS programs on this computer (including the system's
+            // own responder) listen on 5353 too
+            s = Socket udp(Mdns PORT, "0.0.0.0", true)
+            s joinGroup(Mdns GROUP)
+            s multicastTTL(255)
+            s multicastLoop(true)
+            self socket = s
+        }
+        self
+    }
+
+    close() {
+        (self socket == nil) ifFalse {
+            try { self socket leaveGroup(Mdns GROUP) } catch { |e| nil }
+            self socket close
+            self socket = nil
+        }
+        self
+    }
+
+    // Send a Message (or an already-encoded String), by default to the group.
+    send(message, host = nil, port = nil) {
+        data = message
+        (message type == "String") ifFalse { data = message encode }
+        h = host
+        (h == nil) ifTrue { h = Mdns GROUP }
+        p = port
+        (p == nil) ifTrue { p = Mdns PORT }
+        // multicast loops back to ourselves; remember what we said to ignore it
+        self sent push(data)
+        (self sent size > 16) ifTrue { self sent = self sent slice(self sent size - 16, self sent size) }
+        self socket sendTo(h, p, data)
+        self
+    }
+
+    // Milliseconds until a timer in a subclass wants attention, or nil.
+    nextEventIn() { nil }
+
+    // Called after each poll so subclasses can run timers.
+    tick() { self }
+
+    // Called for every decoded packet that isn't our own.
+    handle(message, host, port) { self }
+
+    // Wait up to `ms` milliseconds for packets and handle them. Returns how
+    // many arrived. Call this in your own loop.
+    poll(ms) {
+        wait = ms
+        due = self nextEventIn
+        ((due != nil) && (due < wait)) ifTrue { wait = due }
+        (wait < 0) ifTrue { wait = 0 }
+        count = 0
+        ready = Socket select([self socket], wait)
+        { (ready size > 0) && (count < 64) } whileTrue {
+            pkt = self socket receiveFrom(9000)
+            count = count + 1
+            self dispatch(pkt at(0), pkt at(1), pkt at(2))
+            ready = Socket select([self socket], 0)
+        }
+        self tick
+        count
+    }
+
+    dispatch(data, host, port) {
+        (self sent contains(data)) ifTrue { return nil }
+        m = Mdns Wire decode(data)
+        (m == nil) ifTrue { return nil }
+        (self getSlot("onMessage") == nil) ifFalse { self onMessage(m, host, port) }
+        self handle(m, host, port)
+    }
+}
+
+// One advertised (or discovered) service instance.
+Mdns Service = Object clone {
+    instance = ""        // "My Web Server"
+    type = ""            // "_http._tcp"
+    port = 0
+    txt = nil            // Array of "key=value" strings
+    priority = 0
+    weight = 0
+    ttl = 4500           // seconds the records may be cached
+    host = nil           // "mybox.local" (set when discovered; the Responder's host when advertising)
+    addresses = nil      // Array of IPv4 strings (discovered)
+    expires = nil        // discovered: when the cached PTR lapses (System clock ms)
+
+    init(instance, type, port) {
+        self instance = instance
+        self type = type
+        self port = port
+        self txt = []
+        self addresses = []
+    }
+
+    // "My Web Server._http._tcp.local"
+    fullName() { (Mdns Wire escapeLabel(self instance)) + "." + self type + ".local" }
+
+    // "_http._tcp.local"
+    typeName() { self type + ".local" }
+
+    // TXT entries as a Dict (an entry with no "=" maps to "").
+    txtDict() {
+        d = Dict new
+        self txt each { |e|
+            i = e indexOf("=")
+            (i == nil || i < 0) ifTrue {
+                d set(e, "")
+            } ifFalse {
+                d set(e slice(0, i), e slice(i + 1, e length))
+            }
+        }
+        d
+    }
+
+    toString() { "${instance} (${type}) ${host}:${port}" }
+}
+
+// Advertises services on the local network and answers queries about them.
+Mdns Responder = Mdns Endpoint clone {
+    hostname = ""            // without ".local"
+    address = nil            // IPv4 string for the host's A record
+    services = nil
+    hostTtl = 120
+    state = "stopped"        // stopped, probing, running
+    announcesLeft = 0
+    nextAnnounce = nil
+    conflict = false
+    conflictName = nil
+    onRename = nil           // optional block: { |what, oldName, newName| ... }
+    waitHook = nil           // optional block run while probing waits (lets one program probe and answer)
+
+    init(hostname = nil, address = nil) {
+        super init
+        self hostname = hostname
+        (hostname == nil) ifTrue { self hostname = Mdns defaultHostname }
+        self address = address
+        self services = []
+        self state = "stopped"
+        self nextAnnounce = nil
+        self announcesLeft = 0
+        self onRename = nil
+        self waitHook = nil
+    }
+
+    // "mybox.local"
+    hostFullName() { self hostname + ".local" }
+
+    // Register a service. Can be called before or after `start`; a service
+    // added while running is probed and announced on the next `announce`.
+    add(service) {
+        service host = self hostFullName
+        self services push(service)
+        service
+    }
+
+    // Stop advertising one service (sends its goodbye if we're running).
+    remove(service) {
+        (self state == "running") ifTrue { self sendRecords([service], 0) }
+        self services = self services filter { |s| s != service }
+        self
+    }
+
+    // --- records ---
+
+    hostRecord(ttl = nil) {
+        r = Mdns Record new(self hostFullName, 1, (ttl == nil) ifTrue { self hostTtl } ifFalse { ttl })
+        r address = self address
+        r flush = true
+        r
+    }
+
+    ptrRecord(s) {
+        r = Mdns Record new(s typeName, 12, s ttl)
+        r target = s fullName
+        r
+    }
+
+    srvRecord(s) {
+        r = Mdns Record new(s fullName, 33, s ttl)
+        r priority = s priority
+        r weight = s weight
+        r port = s port
+        r target = self hostFullName
+        r flush = true
+        r
+    }
+
+    txtRecord(s) {
+        r = Mdns Record new(s fullName, 16, s ttl)
+        r txt = s txt
+        r flush = true
+        r
+    }
+
+    // Everything we would publish for `s`: [PTR, SRV, TXT].
+    serviceRecords(s) { [self ptrRecord(s), self srvRecord(s), self txtRecord(s)] }
+
+    // Unsolicited response carrying records for `list` services plus the host
+    // record. ttl = 0 turns them all into goodbyes.
+    sendRecords(list, ttl = nil) {
+        m = Mdns Message new(33792)       // response, authoritative
+        list each { |s|
+            self serviceRecords(s) each { |r|
+                m answers push((ttl == nil) ifTrue { r } ifFalse { r withTtl(ttl) })
+            }
+        }
+        m answers push(self hostRecord(ttl))
+        self send(m)
+    }
+
+    // --- lifecycle ---
+
+    // Open the socket, probe for name conflicts (renaming on conflict), then
+    // start announcing. Blocks for about 750ms while probing.
+    start() {
+        (self address == nil) ifTrue { self address = Mdns localAddress }
+        (self address == nil) ifTrue { raise("mdns: can't work out this computer's IPv4 address; pass it to Mdns Responder new(hostname, address)") }
+        self open
+        self state = "probing"
+        self probe
+        self state = "running"
+        self announcesLeft = 2
+        self nextAnnounce = System clock
+        self tick
+        self
+    }
+
+    // Send goodbyes and close.
+    stop() {
+        (self state == "running") ifTrue {
+            self sendRecords(self services, 0)
+        }
+        self state = "stopped"
+        self nextAnnounce = nil
+        self close
+        self
+    }
+
+    announce() {
+        self sendRecords(self services)
+        self
+    }
+
+    // RFC 6762 section 8: ask three times, 250ms apart, whether anyone else
+    // owns our names. If someone does, pick a new name and start again.
+    probe() {
+        attempts = 0
+        clean = false
+        { !clean } whileTrue {
+            attempts = attempts + 1
+            (attempts > 12) ifTrue { raise("mdns: gave up finding an unused name") }
+            self conflict = false
+            3 times { |i|
+                (self conflict) ifFalse {
+                    self sendProbe
+                    self waitFor(250)
+                }
+            }
+            clean = !(self conflict)
+            (self conflict) ifTrue { self resolveConflict }
+        }
+        self
+    }
+
+    sendProbe() {
+        m = Mdns Message new(0)
+        m questions push(Mdns Question new(self hostFullName, 255, true))
+        self services each { |s| m questions push(Mdns Question new(s fullName, 255, true)) }
+        // our proposed records go in the authority section
+        m authorities push(self hostRecord)
+        self services each { |s|
+            m authorities push(self srvRecord(s))
+            m authorities push(self txtRecord(s))
+        }
+        self send(m)
+    }
+
+    // Poll for `ms` ms in total, stopping early on a conflict.
+    waitFor(ms) {
+        deadline = System clock + ms
+        { (System clock < deadline) && !(self conflict) } whileTrue {
+            left = deadline - System clock
+            (left > 50) ifTrue { left = 50 }
+            self poll(left)
+            (self getSlot("waitHook") == nil) ifFalse { self waitHook() }
+        }
+    }
+
+    // A different host owns a name we wanted. Rename ours: the host "box"
+    // becomes "box-2"; an instance "Web" becomes "Web (2)".
+    resolveConflict() {
+        clash = self conflictName
+        (clash == (self hostFullName lower)) ifTrue {
+            old = self hostname
+            self hostname = Mdns Responder bumpHost(old)
+            self services each { |s| s host = self hostFullName }
+            (self getSlot("onRename") == nil) ifFalse { self onRename("host", old, self hostname) }
+        } ifFalse {
+            self services each { |s|
+                ((s fullName lower) == clash) ifTrue {
+                    old = s instance
+                    s instance = Mdns Responder bumpInstance(old)
+                    (self getSlot("onRename") == nil) ifFalse { self onRename("instance", old, s instance) }
+                }
+            }
+        }
+        self
+    }
+
+    bumpHost(name) {
+        i = name lastIndexOf("-")
+        n = nil
+        (i != nil && i > 0) ifTrue { n = try { (name slice(i + 1, name length)) toInt } catch { |e| nil } }
+        (n == nil) ifTrue { return name + "-2" }
+        (name slice(0, i)) + "-" + (n + 1) toString
+    }
+
+    bumpInstance(name) {
+        (name endsWith(")") && name contains(" (")) ifTrue {
+            i = name lastIndexOf(" (")
+            n = try { (name slice(i + 2, name length - 1)) toInt } catch { |e| nil }
+            (n != nil) ifTrue { return (name slice(0, i)) + " (" + (n + 1) toString + ")" }
+        }
+        name + " (2)"
+    }
+
+    // --- timers ---
+
+    nextEventIn() {
+        (self nextAnnounce == nil) ifTrue { return nil }
+        left = self nextAnnounce - System clock
+        (left < 0) ifTrue { return 0 }
+        left
+    }
+
+    tick() {
+        ((self state == "running") && (self nextAnnounce != nil) && (System clock >= self nextAnnounce)) ifTrue {
+            self announce
+            self announcesLeft = self announcesLeft - 1
+            (self announcesLeft > 0) ifTrue {
+                self nextAnnounce = System clock + 1000
+            } ifFalse {
+                self nextAnnounce = nil
+            }
+        }
+        self
+    }
+
+    // --- incoming ---
+
+    handle(m, host, port) {
+        (self state == "probing") ifTrue {
+            self checkConflict(m)
+        } ifFalse {
+            (self state == "running") ifTrue {
+                m isQuery ifTrue { self answer(m, host, port) }
+            }
+        }
+        self
+    }
+
+    // During probing: does this response contain a record for one of our names
+    // that disagrees with what we would publish?
+    checkConflict(m) {
+        m isResponse ifTrue {
+            ours = [self hostRecord]
+            self services each { |s|
+                ours push(self srvRecord(s))
+                ours push(self txtRecord(s))
+            }
+            m records each { |r|
+                ((r type == 1) || (r type == 33) || (r type == 16)) ifTrue {
+                    mine = ours filter { |o| ((o name lower) == (r name lower)) && (o type == r type) }
+                    ((mine size > 0) && !(mine find { |o| o sameAs(r) } != nil)) ifTrue {
+                        self conflict = true
+                        self conflictName = r name lower
+                    }
+                }
+            }
+        }
+    }
+
+    // Build and send the reply to a query (RFC 6762 section 6).
+    answer(m, host, port) {
+        answers = []
+        extras = []
+        m questions each { |q|
+            self collect(q, answers, extras)
+        }
+        // known-answer suppression: skip what the asker already has (with at
+        // least half its life left)
+        answers = answers filter { |r|
+            known = m answers find { |k|
+                (k sameAs(r)) && (k ttl * 2 >= r ttl)
+            }
+            known == nil
+        }
+        (answers size == 0) ifTrue { return nil }
+        // additional records that are also answers don't repeat
+        extras = extras filter { |x| (answers find { |a| a sameAs(x) }) == nil }
+
+        legacy = port != Mdns PORT
+        reply = Mdns Message new(33792)
+        legacy ifTrue {
+            // a plain DNS resolver (not mDNS-aware): echo its id and question,
+            // reply to it directly, short TTLs
+            reply id = m id
+            reply questions = m questions
+            answers = answers map { |r|
+                x = r withTtl(((r ttl) > 10) ifTrue { 10 } ifFalse { r ttl })
+                x flush = false
+                x
+            }
+        }
+        reply answers = answers
+        reply additionals = extras
+        // A "QU" question asks for a unicast reply, but RFC 6762 lets us multicast
+        // anyway, and with several listeners sharing port 5353 on one computer a
+        // unicast reply reaches only one of them. Only legacy resolvers get unicast.
+        legacy ifTrue {
+            self send(reply, host, port)
+        } ifFalse {
+            self send(reply)
+        }
+        self
+    }
+
+    // Add to `answers` (and `extras`) what we know about question `q`.
+    collect(q, answers, extras) {
+        name = q name lower
+        t = q type
+        (name == Mdns META_QUERY) ifTrue {
+            ((t == 12) || (t == 255)) ifTrue {
+                self services each { |s|
+                    r = Mdns Record new(Mdns META_QUERY, 12, s ttl)
+                    r target = s typeName
+                    self addUnique(answers, r)
+                }
+            }
+            return nil
+        }
+        ((name == (self hostFullName lower)) && ((t == 1) || (t == 255))) ifTrue {
+            self addUnique(answers, self hostRecord)
+        }
+        self services each { |s|
+            ((name == (s typeName lower)) && ((t == 12) || (t == 255))) ifTrue {
+                self addUnique(answers, self ptrRecord(s))
+                self addUnique(extras, self srvRecord(s))
+                self addUnique(extras, self txtRecord(s))
+                self addUnique(extras, self hostRecord)
+            }
+            ((name == (s fullName lower)) && ((t == 33) || (t == 16) || (t == 255))) ifTrue {
+                ((t == 33) || (t == 255)) ifTrue { self addUnique(answers, self srvRecord(s)) }
+                ((t == 16) || (t == 255)) ifTrue { self addUnique(answers, self txtRecord(s)) }
+                self addUnique(extras, self hostRecord)
+            }
+        }
+    }
+
+    addUnique(list, r) {
+        ((list find { |x| x sameAs(r) }) == nil) ifTrue { list push(r) }
+        list
+    }
+}
+
+// Finds services on the network. Call `start`, then `poll(ms)` in a loop; read
+// `services` at any point. Set `onFound` / `onRemoved` for callbacks.
+Mdns Browser = Mdns Endpoint clone {
+    serviceType = nil        // "_http._tcp", or nil to only listen / resolve hosts
+    found = nil              // Dict: lowercased full name -> Service
+    hosts = nil              // Dict: lowercased host -> Array of [address, expiresMs]
+    resolvedAnnounced = nil  // Dict: full name -> true once onFound has fired
+    lastAsk = nil            // Dict: question key -> System clock ms
+    nextQuery = nil
+    queryGap = 1000
+    onFound = nil            // block { |service| ... } once a service has host, port and an address
+    onRemoved = nil          // block { |service| ... } on goodbye or expiry
+
+    init(serviceType) {
+        super init
+        self serviceType = serviceType
+        self found = Dict new
+        self hosts = Dict new
+        self resolvedAnnounced = Dict new
+        self lastAsk = Dict new
+        self nextQuery = nil
+        self queryGap = 1000
+        self onFound = nil
+        self onRemoved = nil
+    }
+
+    start() {
+        self open
+        self nextQuery = System clock
+        self tick
+        self
+    }
+
+    stop() { self close }
+
+    // Resolved services: those with a port and at least one address.
+    services() {
+        out = []
+        self found values each { |s|
+            self refresh(s)
+            ((s port > 0) && (s addresses size > 0)) ifTrue { out push(s) }
+        }
+        out
+    }
+
+    // Every instance heard of so far, resolved or not.
+    allServices() { self found values }
+
+    // The IPv4 address we know for "name.local", or nil.
+    addressOf(hostname) {
+        list = self hosts get(hostname lower)
+        (list == nil || list size == 0) ifTrue { return nil }
+        ((list at(0)) at(0))
+    }
+
+    queryHost(hostname) { self ask(hostname, 1) }
+
+    // Send a question, but not the same one twice within a second.
+    ask(name, type, unicast = false) {
+        key = name lower + "/" + type toString
+        last = self lastAsk get(key)
+        ((last != nil) && ((System clock - last) < 1000)) ifTrue { return self }
+        self lastAsk set(key, System clock)
+        m = Mdns Message new(0)
+        m questions push(Mdns Question new(name, type, unicast))
+        self send(m)
+        self
+    }
+
+    // Repeat the browse query at 1s, 2s, 4s ... (up to an hour apart), per RFC 6762.
+    nextEventIn() {
+        (self nextQuery == nil) ifTrue { return nil }
+        left = self nextQuery - System clock
+        (left < 0) ifTrue { return 0 }
+        left
+    }
+
+    tick() {
+        ((self nextQuery != nil) && (System clock >= self nextQuery)) ifTrue {
+            (self serviceType == nil) ifFalse {
+                m = Mdns Message new(0)
+                m questions push(Mdns Question new(self serviceType + ".local", 12, false))
+                // tell responders what we already know so they stay quiet
+                self found values each { |s|
+                    (s expires == nil) ifFalse {
+                        left = ((s expires - System clock) / 1000)
+                        (left > (s ttl / 2)) ifTrue {
+                            r = Mdns Record new(s typeName, 12, left)
+                            r target = s fullName
+                            m answers push(r)
+                        }
+                    }
+                }
+                self send(m)
+            }
+            self nextQuery = System clock + self queryGap
+            self queryGap = self queryGap * 2
+            (self queryGap > 3600000) ifTrue { self queryGap = 3600000 }
+        }
+        self expire
+        self
+    }
+
+    // Drop services and addresses whose TTL has run out.
+    expire() {
+        now = System clock
+        self found keys each { |k|
+            s = self found get(k)
+            ((s expires != nil) && (now >= s expires)) ifTrue { self drop(k) }
+        }
+        self hosts keys each { |h|
+            self hosts set(h, (self hosts get(h)) filter { |e| (e at(1)) > now })
+        }
+    }
+
+    drop(key) {
+        s = self found get(key)
+        (s == nil) ifTrue { return nil }
+        self found remove(key)
+        wasUp = self resolvedAnnounced has(key)
+        self resolvedAnnounced remove(key)
+        (wasUp && (self getSlot("onRemoved") != nil)) ifTrue { self onRemoved(s) }
+    }
+
+    // Fill s addresses from the host table.
+    refresh(s) {
+        s addresses = []
+        (s host == nil) ifFalse {
+            list = self hosts get(s host lower)
+            (list == nil) ifFalse { list each { |e| s addresses push(e at(0)) } }
+        }
+        s
+    }
+
+    handle(m, host, port) {
+        m isResponse ifTrue { self absorb(m) }
+        self
+    }
+
+    // Take in everything a response says.
+    absorb(m) {
+        recs = m records
+        now = System clock
+        recs each { |r|
+            (r type == 1) ifTrue {
+                // A record: remember host -> address (ttl 0 forgets it)
+                key = r name lower
+                list = self hosts get(key)
+                (list == nil) ifTrue { list = [] }
+                list = list filter { |e| (e at(0)) != r address }
+                (r ttl > 0) ifTrue { list push([r address, now + (r ttl * 1000)]) }
+                self hosts set(key, list)
+            }
+        }
+        (self serviceType == nil) ifFalse {
+            ptrName = (self serviceType + ".local") lower
+            recs each { |r|
+                ((r type == 12) && ((r name lower) == ptrName)) ifTrue {
+                    key = r target lower
+                    (r ttl == 0) ifTrue {
+                        self drop(key)
+                    } ifFalse {
+                        s = self found get(key)
+                        (s == nil) ifTrue {
+                            s = self newService(r target)
+                            self found set(key, s)
+                        }
+                        s ttl = r ttl
+                        s expires = now + (r ttl * 1000)
+                    }
+                }
+            }
+            recs each { |r|
+                s = self found get(r name lower)
+                (s == nil) ifFalse {
+                    (r type == 33) ifTrue {
+                        s port = r port
+                        s priority = r priority
+                        s weight = r weight
+                        s host = r target
+                    }
+                    (r type == 16) ifTrue { s txt = r txt }
+                }
+            }
+            // ask for whatever is still missing, then report completed services
+            self found values each { |s|
+                self refresh(s)
+                (s port == 0) ifTrue {
+                    self ask(s fullName, 255)
+                } ifFalse {
+                    (s addresses size == 0) ifTrue { self ask(s host, 1) }
+                }
+                ((s port > 0) && (s addresses size > 0) && !(self resolvedAnnounced has(s fullName lower))) ifTrue {
+                    self resolvedAnnounced set(s fullName lower, true)
+                    (self getSlot("onFound") == nil) ifFalse { self onFound(s) }
+                }
+            }
+        }
+    }
+
+    // Make a Service from "Instance Name._type._tcp.local".
+    newService(fullName) {
+        suffix = "." + self serviceType + ".local"
+        inst = fullName
+        (fullName lower endsWith(suffix lower)) ifTrue { inst = fullName slice(0, fullName length - suffix length) }
+        // undo the escaping of "." and "\" inside the instance label
+        plain = (inst replace("\\.", ".")) replace("\\\\", "\\")
+        Mdns Service new(plain, self serviceType, 0)
+    }
+}

@@ -1,0 +1,404 @@
+// mdns/wire -- DNS message encoding and decoding (RFC 1035, as used by RFC 6762).
+//
+// Part of the mdns brick; imported by main.clay. Everything hangs off `Mdns` so
+// the brick adds a single top-level name.
+//
+// Names are dotted strings ("My Printer._ipp._tcp.local"). A dot or backslash
+// *inside* a label is written "\." / "\\" (RFC 1035 presentation format), so a
+// service instance called "Printer v1.2" survives a round trip.
+
+// Message flag bits and record types
+Mdns TYPE_A = 1
+Mdns TYPE_PTR = 12
+Mdns TYPE_TXT = 16
+Mdns TYPE_AAAA = 28
+Mdns TYPE_SRV = 33
+Mdns TYPE_NSEC = 47
+Mdns TYPE_ANY = 255
+Mdns CLASS_IN = 1
+
+Mdns Question = Object clone {
+    name = ""
+    type = 1
+    cls = 1
+    unicast = false      // the "QU" bit: the asker would like a unicast reply
+
+    init(name, type, unicast = false) {
+        self name = name
+        self type = type
+        self cls = 1
+        self unicast = unicast
+    }
+}
+
+// One resource record. Which of the data slots is meaningful depends on `type`:
+//   A / AAAA  address               PTR  target
+//   SRV       priority, weight, port, target
+//   TXT       txt (Array of "key=value" strings)
+//   other     raw (the undecoded data bytes as a String)
+Mdns Record = Object clone {
+    name = ""
+    type = 1
+    cls = 1
+    ttl = 120
+    flush = false        // the "cache flush" bit: this record replaces older ones
+    address = nil
+    target = nil
+    priority = 0
+    weight = 0
+    port = 0
+    txt = nil
+    raw = nil
+
+    init(name, type, ttl = 120) {
+        self name = name
+        self type = type
+        self cls = 1
+        self ttl = ttl
+        self flush = false
+        self txt = []
+    }
+
+    // The data portion as bytes, handy for comparing two records.
+    data() { Mdns Wire rdata(self) }
+
+    // The same record with another TTL (0 makes it a "goodbye").
+    withTtl(t) {
+        r = Mdns Record new(self name, self type, t)
+        r cls = self cls
+        r flush = self flush
+        r address = self address
+        r target = self target
+        r priority = self priority
+        r weight = self weight
+        r port = self port
+        r txt = self txt
+        r raw = self raw
+        r
+    }
+
+    // Same name, type and data (TTL and flush bit ignored).
+    sameAs(other) {
+        ((self name lower) == (other name lower)) && (self type == other type) && (self data == other data)
+    }
+
+    toString() {
+        "${name} ${Mdns Wire typeName(type)} ${ttl}s " + (Mdns Wire describe(self))
+    }
+}
+
+Mdns Message = Object clone {
+    id = 0
+    flags = 0
+    questions = nil
+    answers = nil
+    authorities = nil
+    additionals = nil
+
+    init(flags = 0, id = 0) {
+        self id = id
+        self flags = flags
+        self questions = []
+        self answers = []
+        self authorities = []
+        self additionals = []
+    }
+
+    isResponse() { (flags & 32768) != 0 }
+    isQuery() { (flags & 32768) == 0 }
+
+    // Every record in the answer, authority and additional sections.
+    records() { (answers + authorities) + additionals }
+
+    encode() { Mdns Wire encode(self) }
+}
+
+Mdns Wire = Object clone {
+    typeName(t) {
+        names = [[1, "A"], [2, "NS"], [5, "CNAME"], [12, "PTR"], [16, "TXT"], [28, "AAAA"], [33, "SRV"], [47, "NSEC"], [255, "ANY"]]
+        hit = names find { |p| p at(0) == t }
+        (hit == nil) ifTrue { return "TYPE" + t toString }
+        hit at(1)
+    }
+
+    // --- integers ---
+
+    pack16(n) { [(n >> 8) & 255, n & 255] }
+    pack32(n) { [(n >> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255] }
+
+    u16(d, i) {
+        hi = d byteAt(i)
+        lo = d byteAt(i + 1)
+        ((hi == nil) || (lo == nil)) ifTrue { raise("truncated message") }
+        (hi << 8) | lo
+    }
+
+    u32(d, i) { ((self u16(d, i)) << 16) | (self u16(d, i + 2)) }
+
+    hex16(n) {
+        digits = "0123456789abcdef"
+        digits slice((n >> 12) & 15, ((n >> 12) & 15) + 1) + digits slice((n >> 8) & 15, ((n >> 8) & 15) + 1) + digits slice((n >> 4) & 15, ((n >> 4) & 15) + 1) + digits slice(n & 15, (n & 15) + 1)
+    }
+
+    // --- names ---
+
+    // Split a presentation-format name into its labels (Arrays of bytes).
+    labelBytes(name) {
+        labels = []
+        cur = []
+        esc = false
+        name bytes each { |b|
+            esc ifTrue {
+                cur push(b)
+                esc = false
+            } ifFalse {
+                (b == 92) ifTrue {
+                    esc = true
+                } ifFalse {
+                    (b == 46) ifTrue {
+                        (cur size == 0) ifTrue { raise("empty label in name '" + name + "'") }
+                        labels push(cur)
+                        cur = []
+                    } ifFalse { cur push(b) }
+                }
+            }
+        }
+        (cur size > 0) ifTrue { labels push(cur) }
+        labels
+    }
+
+    // The labels of a name as plain (unescaped) strings.
+    labels(name) { (self labelBytes(name)) map { |l| String fromBytes(l) } }
+
+    // Escape one label so it can sit inside a dotted name.
+    escapeLabel(label) { (label replace("\\", "\\\\")) replace(".", "\\.") }
+
+    encodeName(name) {
+        out = []
+        (self labelBytes(name)) each { |l|
+            (l size > 63) ifTrue { raise("label too long in name '" + name + "'") }
+            out push(l size)
+            l each { |b| out push(b) }
+        }
+        out push(0)
+        out
+    }
+
+    // Read a name starting at byte `start` of `d`, following compression
+    // pointers. Returns [name, offset just past the name in the original place].
+    decodeName(d, start) {
+        labels = []
+        pos = start
+        next = nil
+        hops = 0
+        done = false
+        { !done } whileTrue {
+            len = d byteAt(pos)
+            (len == nil) ifTrue { raise("truncated name") }
+            (len == 0) ifTrue {
+                (next == nil) ifTrue { next = pos + 1 }
+                done = true
+            } ifFalse {
+                ((len & 192) == 192) ifTrue {
+                    lo = d byteAt(pos + 1)
+                    (lo == nil) ifTrue { raise("truncated name") }
+                    (next == nil) ifTrue { next = pos + 2 }
+                    hops = hops + 1
+                    (hops > 32) ifTrue { raise("compression loop in name") }
+                    pos = ((len & 63) << 8) | lo
+                } ifFalse {
+                    ((len & 192) != 0) ifTrue { raise("unsupported label type") }
+                    ((pos + 1 + len) > d length) ifTrue { raise("truncated label") }
+                    labels push(self escapeLabel(d slice(pos + 1, pos + 1 + len)))
+                    pos = pos + 1 + len
+                }
+            }
+        }
+        [labels join("."), next]
+    }
+
+    // --- addresses ---
+
+    ipv4Bytes(addr) {
+        parts = addr split(".")
+        (parts size != 4) ifTrue { raise("not an IPv4 address: " + addr) }
+        parts map { |p|
+            n = p toInt
+            ((n == nil) || (n < 0) || (n > 255)) ifTrue { raise("not an IPv4 address: " + addr) }
+            n
+        }
+    }
+
+    // --- encoding ---
+
+    // Record data (the part after RDLENGTH) as an Array of bytes.
+    rdataBytes(r) {
+        out = []
+        t = r type
+        (t == 1) ifTrue {
+            (self ipv4Bytes(r address)) each { |b| out push(b) }
+        } ifFalse {
+            ((t == 12) || (t == 5) || (t == 2)) ifTrue {
+                (self encodeName(r target)) each { |b| out push(b) }
+            } ifFalse {
+                (t == 33) ifTrue {
+                    (self pack16(r priority)) each { |b| out push(b) }
+                    (self pack16(r weight)) each { |b| out push(b) }
+                    (self pack16(r port)) each { |b| out push(b) }
+                    (self encodeName(r target)) each { |b| out push(b) }
+                } ifFalse {
+                    (t == 16) ifTrue {
+                        ((r txt == nil) || (r txt size == 0)) ifTrue { out push(0) }
+                        (r txt == nil) ifFalse {
+                            r txt each { |s|
+                                (s length > 255) ifTrue { raise("TXT string too long") }
+                                out push(s length)
+                                s bytes each { |b| out push(b) }
+                            }
+                        }
+                    } ifFalse {
+                        (r raw == nil) ifFalse { r raw bytes each { |b| out push(b) } }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    rdata(r) { String fromBytes(self rdataBytes(r)) }
+
+    encodeQuestion(q, out) {
+        (self encodeName(q name)) each { |b| out push(b) }
+        (self pack16(q type)) each { |b| out push(b) }
+        (self pack16(q cls | (q unicast ifTrue { 32768 } ifFalse { 0 }))) each { |b| out push(b) }
+    }
+
+    encodeRecord(r, out) {
+        (self encodeName(r name)) each { |b| out push(b) }
+        (self pack16(r type)) each { |b| out push(b) }
+        (self pack16(r cls | (r flush ifTrue { 32768 } ifFalse { 0 }))) each { |b| out push(b) }
+        (self pack32(r ttl)) each { |b| out push(b) }
+        data = self rdataBytes(r)
+        (self pack16(data size)) each { |b| out push(b) }
+        data each { |b| out push(b) }
+    }
+
+    // A Message as the String of bytes to put in a datagram.
+    encode(m) {
+        out = []
+        (self pack16(m id)) each { |b| out push(b) }
+        (self pack16(m flags)) each { |b| out push(b) }
+        (self pack16(m questions size)) each { |b| out push(b) }
+        (self pack16(m answers size)) each { |b| out push(b) }
+        (self pack16(m authorities size)) each { |b| out push(b) }
+        (self pack16(m additionals size)) each { |b| out push(b) }
+        m questions each { |q| self encodeQuestion(q, out) }
+        m answers each { |r| self encodeRecord(r, out) }
+        m authorities each { |r| self encodeRecord(r, out) }
+        m additionals each { |r| self encodeRecord(r, out) }
+        String fromBytes(out)
+    }
+
+    // --- decoding ---
+
+    // Returns [Question, next offset].
+    decodeQuestion(d, pos) {
+        n = self decodeName(d, pos)
+        p = n at(1)
+        q = Mdns Question new(n at(0), self u16(d, p))
+        c = self u16(d, p + 2)
+        q cls = c & 32767
+        q unicast = (c & 32768) != 0
+        [q, p + 4]
+    }
+
+    // Returns [Record, next offset].
+    decodeRecord(d, pos) {
+        n = self decodeName(d, pos)
+        p = n at(1)
+        r = Mdns Record new(n at(0), self u16(d, p))
+        c = self u16(d, p + 2)
+        r cls = c & 32767
+        r flush = (c & 32768) != 0
+        r ttl = self u32(d, p + 4)
+        len = self u16(d, p + 8)
+        start = p + 10
+        stop = start + len
+        (stop > d length) ifTrue { raise("truncated record") }
+        t = r type
+        (t == 1) ifTrue {
+            (len != 4) ifTrue { raise("bad A record") }
+            r address = (((0..3) map { |i| (d byteAt(start + i)) toString }) join("."))
+        } ifFalse {
+            (t == 28) ifTrue {
+                (len != 16) ifTrue { raise("bad AAAA record") }
+                r address = (((0..7) map { |i| self hex16(self u16(d, start + (i * 2))) }) join(":"))
+            } ifFalse {
+                ((t == 12) || (t == 5) || (t == 2)) ifTrue {
+                    r target = (self decodeName(d, start)) at(0)
+                } ifFalse {
+                    (t == 33) ifTrue {
+                        r priority = self u16(d, start)
+                        r weight = self u16(d, start + 2)
+                        r port = self u16(d, start + 4)
+                        r target = (self decodeName(d, start + 6)) at(0)
+                    } ifFalse {
+                        (t == 16) ifTrue {
+                            strings = []
+                            i = start
+                            { i < stop } whileTrue {
+                                sl = d byteAt(i)
+                                ((i + 1 + sl) > stop) ifTrue { raise("bad TXT record") }
+                                (sl > 0) ifTrue { strings push(d slice(i + 1, i + 1 + sl)) }
+                                i = i + 1 + sl
+                            }
+                            r txt = strings
+                        } ifFalse {
+                            r raw = d slice(start, stop)
+                        }
+                    }
+                }
+            }
+        }
+        [r, stop]
+    }
+
+    // Parse a datagram. Returns a Message, or nil if it is not a well-formed
+    // DNS message (mDNS shares its port with the world, so junk is normal).
+    decode(d) {
+        try {
+            (d length < 12) ifTrue { raise("short message") }
+            m = Mdns Message new(self u16(d, 2), self u16(d, 0))
+            qd = self u16(d, 4)
+            an = self u16(d, 6)
+            ns = self u16(d, 8)
+            ar = self u16(d, 10)
+            pos = 12
+            qd times { |i|
+                x = self decodeQuestion(d, pos)
+                m questions push(x at(0))
+                pos = x at(1)
+            }
+            [[an, m answers], [ns, m authorities], [ar, m additionals]] each { |sec|
+                (sec at(0)) times { |i|
+                    x = self decodeRecord(d, pos)
+                    (sec at(1)) push(x at(0))
+                    pos = x at(1)
+                }
+            }
+            m
+        } catch { |e| nil }
+    }
+
+    // A short human-readable form of a record's data.
+    describe(r) {
+        t = r type
+        ((t == 1) || (t == 28)) ifTrue { return r address }
+        ((t == 12) || (t == 5) || (t == 2)) ifTrue { return r target }
+        (t == 33) ifTrue { return "${r priority} ${r weight} ${r port} ${r target}" }
+        (t == 16) ifTrue { return (r txt) join(" ") }
+        n = 0
+        (r raw == nil) ifFalse { n = r raw length }
+        "(" + n toString + " bytes)"
+    }
+}

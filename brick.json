@@ -1,0 +1,8 @@
+{
+  "name": "mdns",
+  "version": "0.1.0",
+  "clay": ">=0.3.15",
+  "description": "Multicast DNS (Bonjour/Avahi): advertise services, and optionally browse or listen",
+  "main": "src/main.clay",
+  "deps": {}
+}
